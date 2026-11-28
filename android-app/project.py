@@ -236,30 +236,30 @@ class TikService : AccessibilityService() {
         @Volatile var lastDump: String = ""
         val PKGS = listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill")
         val MARKERS = listOf("all activity", "كل النشاط")
+        val END_MARKERS = listOf("suggested accounts", "حسابات مقترحة", "حسابات مقترحه")
     }
 
     private val h = Handler(Looper.getMainLooper())
     private val db by lazy { Db(this) }
     private var last = 0L
     private var pulling = false
-    private var idle = 0
     private var steps = 0
     private var waits = 0
     private var va = 0
+    private var stuck = 0
+    private var pullStart = 0L
     private var mode = 0
-    private var gKey = ""
-    private var gTxt = ""
     private var gKind = ""
-    private var gN = 0
     private var gTs = 0L
     private var gStep = 0
-    private var gIdle = 0
+    private var gStuck = 0
     private val gSeen = HashSet<String>()
-    private val tried = HashSet<String>()
+    private val todo = HashSet<String>()
+    private val seen = HashSet<String>()
     private val g1 = Regex("and\\s+(\\d+)\\s+others?", RegexOption.IGNORE_CASE)
     private val g2 = Regex("و\\s*(\\d+)\\s*(آخرين|آخر|أخرى|آخرون|اخرين)")
+    private val s1 = Regex("^(.*?)\\s+(liked|saved|reposted|added)\\b", RegexOption.IGNORE_CASE)
     private val junk = setOf("follow", "follow back", "following", "friends", "message", "remove", "view all", "متابعة", "متابعة بالمثل", "يتابع", "أصدقاء", "رسالة", "إزالة")
-    private var pullStart = 0L
 
     override fun onServiceConnected() {
         instance = this
@@ -280,7 +280,7 @@ class TikService : AccessibilityService() {
         last = now
         val root = rootInActiveWindow ?: return
         lastDump = dump(root)
-        if (onActivity(root)) scan(root, now)
+        if (!pulling && onActivity(root)) scan(root, now)
     }
 
     private fun dump(n: AccessibilityNodeInfo?, d: Int = 0, sb: StringBuilder = StringBuilder()): String {
@@ -315,6 +315,15 @@ class TikService : AccessibilityService() {
         }
     }
 
+    private fun endReached(root: AccessibilityNodeInfo): Boolean {
+        val all = ArrayList<String>()
+        texts(root, all)
+        return all.any { t ->
+            val l = t.lowercase()
+            END_MARKERS.any { m -> l.contains(m) }
+        }
+    }
+
     private fun scrollables(n: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>, d: Int = 0) {
         if (n == null || d > 30) return
         if (n.isScrollable) out.add(n)
@@ -336,22 +345,41 @@ class TikService : AccessibilityService() {
         return s.replace(Regex("\\s+"), " ").trim()
     }
 
+    private fun parseN(t: String): Int {
+        val m = g1.find(t) ?: g2.find(t)
+        return m?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    }
+
     private fun scan(root: AccessibilityNodeInfo, ts: Long): Int {
         val list = bestList(root) ?: return 0
-        var added = 0
+        var fresh = 0
         for (i in list.childCount - 1 downTo 0) {
             val row = list.getChild(i) ?: continue
             val parts = ArrayList<String>()
             texts(row, parts)
             val txt = parts.joinToString(" · ")
             if (txt.length < 6) continue
+            if (seen.add(keyOf(txt))) fresh++
             val low = txt.lowercase()
             if (low.contains("follow back") || low.contains("people you may know") || low.contains("suggested")) continue
             val kind = kindOf(txt)
             if (kind == "other") continue
-            if (db.add(keyOf(txt), txt, kind, ts)) added++
+            if (kind == "like" || kind == "repost" || kind == "save") {
+                if (parseN(txt) > 0) continue
+                val m = s1.find(txt)
+                if (m != null) {
+                    val names = m.groupValues[1].replace(" and ", ", ").split(",")
+                    for (nm0 in names) {
+                        val nm = nm0.trim().trimEnd('·', ' ')
+                        if (nm.isEmpty()) continue
+                        db.add("g|" + kind + "|" + nm.lowercase(), nm + " · " + (KIND_AR[kind] ?: ""), kind, ts)
+                    }
+                    continue
+                }
+            }
+            db.add(keyOf(txt), txt, kind, ts)
         }
-        return added
+        return fresh
     }
 
     private fun clickByText(root: AccessibilityNodeInfo, vararg labels: String): Boolean {
@@ -396,25 +424,18 @@ class TikService : AccessibilityService() {
         return false
     }
 
-    private fun parseN(t: String): Int {
-        val m = g1.find(t) ?: g2.find(t)
-        return m?.groupValues?.get(1)?.toIntOrNull() ?: 0
-    }
-
     private fun openNextGroup(root: AccessibilityNodeInfo): Boolean {
+        if (todo.isEmpty()) return false
         val list = bestList(root) ?: return false
         for (i in 0 until list.childCount) {
             val row = list.getChild(i) ?: continue
             val parts = ArrayList<String>()
             texts(row, parts)
             val txt = parts.joinToString(" · ")
-            val n = parseN(txt)
-            if (n == 0) continue
+            if (parseN(txt) == 0) continue
             val kind = kindOf(txt)
-            if (kind == "other") continue
-            val k = keyOf(txt)
-            if (tried.contains(k) || db.groupN(k) >= n) continue
-            tried.add(k)
+            if (!todo.contains(kind)) continue
+            todo.remove(kind)
             var c: AccessibilityNodeInfo? = row
             var d = 0
             while (c != null && !c.isClickable && d < 6) {
@@ -422,15 +443,12 @@ class TikService : AccessibilityService() {
                 d++
             }
             if (c == null || !c.isClickable) continue
-            gKey = k
-            gTxt = txt
             gKind = kind
-            gN = n
             gTs = pullStart - steps * 1000L
             gStep = 0
-            gIdle = 0
+            gStuck = 0
             gSeen.clear()
-            idle = 0
+            stuck = 0
             mode = 1
             c.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             h.postDelayed({ pullStep() }, 2000)
@@ -459,37 +477,38 @@ class TikService : AccessibilityService() {
     private fun groupStep(root: AccessibilityNodeInfo) {
         gStep++
         if (onActivity(root)) {
-            if (gStep > 2) mode = 0
+            if (gStep > 3) mode = 0
             h.postDelayed({ pullStep() }, 1500)
             return
         }
-        var added = 0
+        var fresh = 0
         for (nm in readNames(root)) {
             if (gSeen.add(nm)) {
-                val label = nm + " · " + (KIND_AR[gKind] ?: "") + " (من: " + gTxt.take(60) + ")"
-                if (db.add("g|" + gKey + "|" + nm.lowercase(), label, gKind, gTs)) added++
+                fresh++
+                db.add("g|" + gKind + "|" + nm.lowercase(), nm + " · " + (KIND_AR[gKind] ?: ""), gKind, gTs)
             }
         }
-        if (added == 0) gIdle++ else gIdle = 0
         val moved = bestList(root)?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) ?: false
-        if (!moved || gIdle >= 2 || gStep > 25) {
-            db.setGroup(gKey, gN)
+        if (!moved || fresh == 0) gStuck++ else gStuck = 0
+        if (gStuck >= 4 || gStep > 80) {
             mode = 0
             performGlobalAction(GLOBAL_ACTION_BACK)
             h.postDelayed({ pullStep() }, 1800)
             return
         }
-        h.postDelayed({ pullStep() }, 1200)
+        h.postDelayed({ pullStep() }, if (gStuck > 0) 2500L else 1200L)
     }
 
     fun startPull() {
         pulling = true
-        idle = 0
         steps = 0
         waits = 0
         va = 0
+        stuck = 0
         mode = 0
-        tried.clear()
+        seen.clear()
+        todo.clear()
+        todo.addAll(listOf("like", "repost", "save"))
         pullStart = System.currentTimeMillis()
         h.postDelayed({ pullStep() }, 2500)
     }
@@ -529,16 +548,20 @@ class TikService : AccessibilityService() {
             h.postDelayed({ pullStep() }, 2000)
             return
         }
-        val n = scan(root, pullStart - steps * 1000L)
+        val fresh = scan(root, pullStart - steps * 1000L)
         if (openNextGroup(root)) return
-        if (n == 0) idle++ else idle = 0
-        val moved = bestList(root)?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) ?: false
-        steps++
-        if (!moved || idle >= 4 || steps > 150) {
-            stopPull("خلصت. المحفوظ: " + db.count() + " تنبيه")
+        if (endReached(root)) {
+            stopPull("خلصت. المحفوظ: " + db.count())
             return
         }
-        h.postDelayed({ pullStep() }, 1500)
+        val moved = bestList(root)?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) ?: false
+        steps++
+        if (!moved || fresh == 0) stuck++ else stuck = 0
+        if (stuck >= 4 || steps > 150) {
+            stopPull("خلصت. المحفوظ: " + db.count())
+            return
+        }
+        h.postDelayed({ pullStep() }, if (stuck > 0) 2500L else 1500L)
     }
 }
 '''
