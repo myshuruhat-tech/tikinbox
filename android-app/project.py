@@ -256,6 +256,16 @@ class TikService : AccessibilityService() {
     private val gSeen = HashSet<String>()
     private val todo = HashSet<String>()
     private val seen = HashSet<String>()
+    private val cnt = HashMap<String, Int>()
+    private val openedRows = HashSet<String>()
+    private val pending = ArrayList<Triple<String, String, Long>>()
+    private val cSeen = HashSet<String>()
+    private var cStage = 0
+    private var cStep = 0
+    private var cStuck = 0
+    private var cWait = 0
+    private var cRetry = 0
+    private var cBase = 0L
     private val g1 = Regex("and\\s+(\\d+)\\s+others?", RegexOption.IGNORE_CASE)
     private val g2 = Regex("و\\s*(\\d+)\\s*(آخرين|آخر|أخرى|آخرون|اخرين)")
     private val s1 = Regex("^(.*?)\\s+(liked|saved|reposted|added)\\b", RegexOption.IGNORE_CASE)
@@ -364,18 +374,19 @@ class TikService : AccessibilityService() {
             if (low.contains("follow back") || low.contains("people you may know") || low.contains("suggested")) continue
             val kind = kindOf(txt)
             if (kind == "other") continue
+            if (kind == "comment") continue
             if (kind == "like" || kind == "repost" || kind == "save") {
-                if (parseN(txt) > 0) continue
-                val m = s1.find(txt)
-                if (m != null) {
-                    val names = m.groupValues[1].replace(" and ", ", ").split(",")
-                    for (nm0 in names) {
-                        val nm = nm0.trim().trimEnd('·', ' ')
-                        if (nm.isEmpty()) continue
-                        db.add("g|" + kind + "|" + nm.lowercase(), nm + " · " + (KIND_AR[kind] ?: ""), kind, ts)
+                if (pulling && parseN(txt) == 0) {
+                    val m = s1.find(txt)
+                    if (m != null) {
+                        val names = m.groupValues[1].replace(" and ", ", ").split(",")
+                        for (nm0 in names) {
+                            val nm = nm0.trim().trimEnd('·', ' ')
+                            if (nm.isNotEmpty()) pending.add(Triple(kind, nm, ts))
+                        }
                     }
-                    continue
                 }
+                continue
             }
             db.add(keyOf(txt), txt, kind, ts)
         }
@@ -425,7 +436,6 @@ class TikService : AccessibilityService() {
     }
 
     private fun openNextGroup(root: AccessibilityNodeInfo): Boolean {
-        if (todo.isEmpty()) return false
         val list = bestList(root) ?: return false
         for (i in 0 until list.childCount) {
             val row = list.getChild(i) ?: continue
@@ -434,7 +444,11 @@ class TikService : AccessibilityService() {
             val txt = parts.joinToString(" · ")
             if (parseN(txt) == 0) continue
             val kind = kindOf(txt)
-            if (!todo.contains(kind)) continue
+            if (kind != "like" && kind != "repost" && kind != "save") continue
+            val rk = keyOf(txt)
+            if ((cnt[kind] ?: 0) >= 3 || openedRows.contains(rk)) continue
+            openedRows.add(rk)
+            cnt[kind] = (cnt[kind] ?: 0) + 1
             todo.remove(kind)
             var c: AccessibilityNodeInfo? = row
             var d = 0
@@ -499,6 +513,118 @@ class TikService : AccessibilityService() {
         h.postDelayed({ pullStep() }, if (gStuck > 0) 2500L else 1200L)
     }
 
+    private fun clickExact(root: AccessibilityNodeInfo, top: Boolean, vararg labels: String): Boolean {
+        val hh = resources.displayMetrics.heightPixels
+        for (lb in labels) {
+            val ns = root.findAccessibilityNodeInfosByText(lb) ?: continue
+            for (n in ns) {
+                val t = (n.text?.toString() ?: n.contentDescription?.toString() ?: "").trim()
+                if (!t.equals(lb, true)) continue
+                if (top) {
+                    val r = Rect()
+                    n.getBoundsInScreen(r)
+                    if (r.top > hh * 0.2) continue
+                }
+                var c: AccessibilityNodeInfo? = n
+                var d = 0
+                while (c != null && !c.isClickable && d < 6) {
+                    c = c.parent
+                    d++
+                }
+                if (c != null && c.isClickable) {
+                    c.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun finishMain() {
+        for (p in pending) {
+            if (todo.contains(p.first)) {
+                db.add("g|" + p.first + "|" + p.second.lowercase(), p.second + " · " + (KIND_AR[p.first] ?: ""), p.first, p.third)
+            }
+        }
+        pending.clear()
+        cSeen.clear()
+        cStage = 0
+        cStep = 0
+        cStuck = 0
+        cWait = 0
+        cRetry = 0
+        cBase = pullStart - (steps + 5) * 1000L
+        mode = 2
+        h.postDelayed({ pullStep() }, 1000)
+    }
+
+    private fun commentRead(root: AccessibilityNodeInfo, ts: Long): Int {
+        val list = bestList(root) ?: return 0
+        var fresh = 0
+        for (i in list.childCount - 1 downTo 0) {
+            val row = list.getChild(i) ?: continue
+            val ps = ArrayList<String>()
+            texts(row, ps)
+            val txt = ps.joinToString(" · ")
+            if (txt.length < 6) continue
+            val low = txt.lowercase()
+            if (low.contains("suggested") || low.contains("people you may know") || low.contains("follow back")) continue
+            val k = keyOf(txt)
+            if (cSeen.add(k)) fresh++
+            db.add("c|" + k, txt, "comment", ts)
+        }
+        return fresh
+    }
+
+    private fun commentStep(root: AccessibilityNodeInfo) {
+        cStep++
+        if (cStage == 0) {
+            if (clickExact(root, false, "comments", "التعليقات")) {
+                cStage = 2
+            } else if (clickExact(root, true, "activity", "النشاط")) {
+                cStage = 1
+                cWait = 0
+            } else {
+                cRetry++
+                if (cRetry > 5) {
+                    stopPull("ما لقيت فلتر التعليقات. المحفوظ: " + db.count())
+                    return
+                }
+            }
+            h.postDelayed({ pullStep() }, 1800)
+            return
+        }
+        if (cStage == 1) {
+            if (clickExact(root, false, "comments", "التعليقات")) {
+                cStage = 2
+            } else {
+                cWait++
+                if (cWait > 4) {
+                    cStage = 0
+                    cRetry++
+                    if (cRetry > 2) {
+                        stopPull("ما قدرت أفتح فلتر التعليقات. المحفوظ: " + db.count())
+                        return
+                    }
+                }
+            }
+            h.postDelayed({ pullStep() }, 1800)
+            return
+        }
+        val fresh = commentRead(root, cBase - cStep * 1000L)
+        if (endReached(root)) {
+            stopPull("خلصت. المحفوظ: " + db.count())
+            return
+        }
+        val moved = bestList(root)?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) ?: false
+        if (!moved || fresh == 0) cStuck++ else cStuck = 0
+        if (cStuck >= 4 || cStep > 100) {
+            stopPull("خلصت. المحفوظ: " + db.count())
+            return
+        }
+        h.postDelayed({ pullStep() }, if (cStuck > 0) 2500L else 1500L)
+    }
+
     fun startPull() {
         pulling = true
         steps = 0
@@ -507,7 +633,10 @@ class TikService : AccessibilityService() {
         stuck = 0
         mode = 0
         seen.clear()
+        pending.clear()
         todo.clear()
+        cnt.clear()
+        openedRows.clear()
         todo.addAll(listOf("like", "repost", "save"))
         pullStart = System.currentTimeMillis()
         h.postDelayed({ pullStep() }, 2500)
@@ -531,6 +660,10 @@ class TikService : AccessibilityService() {
             groupStep(root)
             return
         }
+        if (mode == 2) {
+            commentStep(root)
+            return
+        }
         if (!onActivity(root)) {
             waits++
             if (waits > 30) {
@@ -551,14 +684,14 @@ class TikService : AccessibilityService() {
         val fresh = scan(root, pullStart - steps * 1000L)
         if (openNextGroup(root)) return
         if (endReached(root)) {
-            stopPull("خلصت. المحفوظ: " + db.count())
+            finishMain()
             return
         }
         val moved = bestList(root)?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) ?: false
         steps++
         if (!moved || fresh == 0) stuck++ else stuck = 0
         if (stuck >= 4 || steps > 150) {
-            stopPull("خلصت. المحفوظ: " + db.count())
+            finishMain()
             return
         }
         h.postDelayed({ pullStep() }, if (stuck > 0) 2500L else 1500L)
