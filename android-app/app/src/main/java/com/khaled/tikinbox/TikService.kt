@@ -2,6 +2,7 @@ package com.khaled.tikinbox
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
+import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
@@ -74,7 +75,10 @@ class TikService : AccessibilityService() {
     private fun onActivity(root: AccessibilityNodeInfo): Boolean {
         val all = ArrayList<String>()
         texts(root, all)
-        return all.any { t -> MARKERS.any { m -> t.lowercase().contains(m) } }
+        return all.any { t ->
+            val l = t.lowercase().trim()
+            MARKERS.any { m -> l.contains(m) } || l == "activity" || l == "النشاط"
+        }
     }
 
     private fun scrollables(n: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>, d: Int = 0) {
@@ -133,6 +137,29 @@ class TikService : AccessibilityService() {
         return false
     }
 
+    private fun clickBottom(root: AccessibilityNodeInfo, vararg labels: String): Boolean {
+        val hh = resources.displayMetrics.heightPixels
+        for (lb in labels) {
+            val ns = root.findAccessibilityNodeInfosByText(lb) ?: continue
+            for (n in ns) {
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                if (r.top < hh * 0.8) continue
+                var c: AccessibilityNodeInfo? = n
+                var d = 0
+                while (c != null && !c.isClickable && d < 6) {
+                    c = c.parent
+                    d++
+                }
+                if (c != null && c.isClickable) {
+                    c.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     fun startPull() {
         pulling = true
         idle = 0
@@ -162,8 +189,8 @@ class TikService : AccessibilityService() {
                 stopPull("ما لقيت صفحة النشاط. افتح الوارد يدوياً وارجع اضغط اسحب")
                 return
             }
-            if (!clickByText(root, "All activity", "كل النشاط")) {
-                clickByText(root, "Inbox", "صندوق الوارد", "الوارد")
+            if (!clickByText(root, "Activity & new followers", "new followers", "المتابعين الجدد", "المتابعون الجدد", "متابعين جدد")) {
+                clickBottom(root, "Inbox", "صندوق الوارد", "الوارد")
             }
             h.postDelayed({ pullStep() }, 2000)
             return
