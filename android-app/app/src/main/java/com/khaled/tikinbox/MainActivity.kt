@@ -75,7 +75,7 @@ class MainActivity : Activity() {
 
         val fr = LinearLayout(this)
         fr.orientation = LinearLayout.HORIZONTAL
-        val kinds = listOf("" to "الكل", "save" to "حفظ", "share" to "مشاركة", "like" to "إعجاب", "comment" to "تعليق", "follow" to "متابعة")
+        val kinds = listOf("" to "الكل", "save" to "حفظ", "share" to "مشاركة", "like" to "إعجاب", "repost" to "إعادة نشر", "comment" to "تعليق", "follow" to "متابعة")
         for ((k, t) in kinds) fr.addView(btn(t) { kind = k; refresh() })
         val hs = HorizontalScrollView(this)
         hs.addView(fr)

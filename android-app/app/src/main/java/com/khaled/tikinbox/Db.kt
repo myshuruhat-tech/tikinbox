@@ -8,6 +8,7 @@ import android.database.sqlite.SQLiteOpenHelper
 val KIND_AR = mapOf(
     "save" to "حفظ",
     "share" to "مشاركة",
+    "repost" to "إعادة نشر",
     "like" to "إعجاب",
     "comment" to "تعليق",
     "follow" to "متابعة",
@@ -19,22 +20,26 @@ fun kindOf(t: String): String {
     fun has(vararg w: String): Boolean = w.any { s.contains(it) }
     return when {
         has("saved", "favorite", "حفظ", "المفضلة") -> "save"
+        has("reposted", "أعاد نشر", "إعادة نشر") -> "repost"
         has("shared", "مشارك", "شارك") -> "share"
         has("liked", "أعجب", "إعجاب") -> "like"
         has("comment", "replied", "علق", "علّق", "تعليق", "رد على") -> "comment"
-        has("follow", "تابع", "متابع") -> "follow"
+        has("started following", "now following", "بدأ بمتابعتك", "بدأت بمتابعتك", "بدأ متابعتك") -> "follow"
         has("mention", "ذكر", "أشار") -> "mention"
         else -> "other"
     }
 }
 
-class Db(c: Context) : SQLiteOpenHelper(c, "tik.db", null, 1) {
+class Db(c: Context) : SQLiteOpenHelper(c, "tik.db", null, 2) {
 
     override fun onCreate(d: SQLiteDatabase) {
         d.execSQL("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, k TEXT UNIQUE, txt TEXT, kind TEXT, ts INTEGER)")
+        d.execSQL("CREATE TABLE IF NOT EXISTS grp (k TEXT PRIMARY KEY, n INTEGER)")
     }
 
-    override fun onUpgrade(d: SQLiteDatabase, o: Int, n: Int) {}
+    override fun onUpgrade(d: SQLiteDatabase, o: Int, n: Int) {
+        d.execSQL("CREATE TABLE IF NOT EXISTS grp (k TEXT PRIMARY KEY, n INTEGER)")
+    }
 
     fun add(k: String, txt: String, kind: String, ts: Long): Boolean {
         val v = ContentValues()
@@ -43,6 +48,19 @@ class Db(c: Context) : SQLiteOpenHelper(c, "tik.db", null, 1) {
         v.put("kind", kind)
         v.put("ts", ts)
         return writableDatabase.insertWithOnConflict("items", null, v, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+    }
+
+    fun groupN(k: String): Int {
+        readableDatabase.rawQuery("SELECT n FROM grp WHERE k = ?", arrayOf(k)).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    fun setGroup(k: String, n: Int) {
+        val v = ContentValues()
+        v.put("k", k)
+        v.put("n", n)
+        writableDatabase.insertWithOnConflict("grp", null, v, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     fun count(): Int {
