@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TikInbox</string>
+    <string name="service_desc">يقرأ تنبيهات تيك توك داخل التطبيق ويحفظها على جوالك فقط.</string>
+</resources>
